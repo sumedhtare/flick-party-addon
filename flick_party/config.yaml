@@ -1,5 +1,5 @@
 name: Flick Party Server
-version: "1.0.0"
+version: "1.0.1"
 slug: flick_party
 description: >-
   Flick watch-party room server — TMDB identity sync + host playback clock,
@@ -12,6 +12,7 @@ startup: application
 boot: auto
 init: false
 host_network: false
+webui: "http://[HOST]:[PORT:8787]/"
 ports:
   8787/tcp: 8787
 ports_description:
