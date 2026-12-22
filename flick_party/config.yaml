@@ -1,5 +1,5 @@
 name: Flick Party Server
-version: "1.0.1"
+version: "1.0.2"
 slug: flick_party
 description: >-
   Flick watch-party room server — TMDB identity sync + host playback clock,

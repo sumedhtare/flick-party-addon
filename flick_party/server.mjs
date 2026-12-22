@@ -423,12 +423,34 @@ const concatWebBody = async (prefix, reader, maxBytes) => {
 
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
-/** 1shows wraps MPEG-TS in a 1×1 PNG. Mobile players resync; HLS.js cannot. */
-const tsAfterPngPrefix = (buf) => {
-  if (buf.length < 16 || !buf.subarray(0, 8).equals(PNG_SIG)) return 0;
-  const iend = buf.indexOf('IEND', 8, 'latin1');
-  if (iend < 8 || iend + 8 >= buf.length) return 0;
-  return buf[iend + 8] === 0x47 ? iend + 8 : 0;
+/**
+ * Some hosts disguise MPEG-TS segments as a 1×1 PNG. Mobile players resync;
+ * HLS.js cannot. Two layouts seen:
+ *  - PNG…IEND followed by raw TS            → { skip, length: null }
+ *  - TS inside a custom chunk (e.g. "tsDa"), IEND at the end
+ *                                            → { skip, length: chunk length }
+ * Returns null when the buffer is not a disguised segment.
+ */
+const tsInPngPrefix = (buf) => {
+  if (buf.length < 16 || !buf.subarray(0, 8).equals(PNG_SIG)) return null;
+  let off = 8;
+  while (off + 8 <= buf.length) {
+    const len = buf.readUInt32BE(off);
+    const type = buf.toString('latin1', off + 4, off + 8);
+    const dataStart = off + 8;
+    if (type === 'IEND') {
+      const after = dataStart + 4;
+      return after < buf.length && buf[after] === 0x47
+        ? { skip: after, length: null }
+        : null;
+    }
+    if (dataStart >= buf.length) return null;
+    if (type !== 'IDAT' && buf[dataStart] === 0x47) {
+      return { skip: dataStart, length: len };
+    }
+    off = dataStart + len + 4;
+  }
+  return null;
 };
 
 const readWebPrefix = async (body, minBytes) => {
@@ -570,28 +592,35 @@ const serveMedia = async (code, req, res) => {
       return;
     }
 
-    const skip = tsAfterPngPrefix(prefix);
-    const start = skip ? prefix.subarray(skip) : prefix;
-    if (skip) {
+    const png = tsInPngPrefix(prefix);
+    let remaining = png?.length ?? Infinity;
+    let start = png ? prefix.subarray(png.skip) : prefix;
+    if (png) {
       outHeaders['content-type'] = 'video/mp2t';
       delete outHeaders['content-length'];
-      streamflixLog('proxy strip png', code, host, skip);
+      streamflixLog('proxy strip png', code, host, png.skip, png.length ?? '');
+      start = start.subarray(0, remaining);
+      remaining -= start.length;
     }
     res.writeHead(upstream.status, outHeaders);
     if (start.length) res.write(start);
-    if (!reader) {
+    if (!reader || remaining <= 0) {
+      if (reader) reader.cancel().catch(() => {});
       res.end();
       return;
     }
     try {
-      while (true) {
+      while (remaining > 0) {
         const { done, value } = await reader.read();
         if (done) break;
-        const chunk = Buffer.from(value);
+        let chunk = Buffer.from(value);
+        if (chunk.length > remaining) chunk = chunk.subarray(0, remaining);
+        remaining -= chunk.length;
         if (!res.write(chunk)) {
           await new Promise((resolve) => res.once('drain', resolve));
         }
       }
+      if (remaining <= 0) reader.cancel().catch(() => {});
       res.end();
     } catch {
       res.destroy();
